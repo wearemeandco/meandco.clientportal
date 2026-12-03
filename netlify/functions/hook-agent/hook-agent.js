@@ -36,14 +36,29 @@ const crypto = require('crypto');
 const json = (code, obj) => ({ statusCode: code, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }, body: JSON.stringify(obj) });
 const clean = (v, n) => String(v == null ? '' : v).replace(/\u2014/g, ',').trim().slice(0, n);
 
-function authorized(event) {
-  const want = String(process.env.EVERLY_AGENT_TOKEN || '');
+/* Checks the door key and says why it failed, never what either key is.
+   Both sides are trimmed, so a newline pasted into Netlify or into a
+   routine's network secret no longer reads as a different key.
+     ok             the key matches
+     not_configured EVERLY_AGENT_TOKEN is unset here or shorter than 24 characters
+     no_key_sent    the request carried no Authorization header (the caller's
+                    environment has no network secret for this host)
+     key_mismatch   a key came in and it is not this portal's key */
+function checkKey(event) {
+  const want = String(process.env.EVERLY_AGENT_TOKEN || '').trim();
+  if (want.length < 24) return 'not_configured';
   const h = (event.headers && (event.headers.authorization || event.headers.Authorization)) || '';
-  const got = String(h).replace(/^Bearer\s+/i, '');
-  if (want.length < 24 || !got) return false;
+  const got = String(h).trim().replace(/^Bearer(\s+|$)/i, '').trim();
+  if (!got) return 'no_key_sent';
   const a = crypto.createHash('sha256').update(got).digest(), b = crypto.createHash('sha256').update(want).digest();
-  return crypto.timingSafeEqual(a, b);
+  return crypto.timingSafeEqual(a, b) ? 'ok' : 'key_mismatch';
 }
+
+const KEY_HELP = {
+  not_configured: 'The portal has no agent key. EVERLY_AGENT_TOKEN on this Netlify site is unset or shorter than 24 characters.',
+  no_key_sent: 'No key came with this request. The calling routine\'s environment needs a network secret for this host (header Authorization, value "Bearer " and the key).',
+  key_mismatch: 'A key came with this request and it is not this portal\'s key. The routine\'s network secret and EVERLY_AGENT_TOKEN on Netlify differ.',
+};
 
 const INQUIRY_STAGES = ['contacted', 'call_booked', 'proposal', 'won', 'closed'];
 const CARD_STATUSES = ['not_started', 'in_progress', 'complete'];
@@ -80,10 +95,17 @@ async function writableCard(slug, cardId) {
 }
 
 
+exports.checkKey = checkKey;
+
 exports.handler = async function (event) {
   require('../portal/store').connectBlobs(event);
   if ((event.httpMethod || 'GET').toUpperCase() !== 'POST') return json(405, { error: 'Use POST.' });
-  if (!authorized(event)) return json(401, { error: 'Not Everly.' });
+  const key = checkKey(event);
+  if (key !== 'ok') {
+    const host = String((event.headers && (event.headers.host || event.headers.Host)) || '');
+    console.error('[hook-agent] refused: ' + key + ' host=' + host);
+    return json(key === 'not_configured' ? 503 : 401, { error: key === 'not_configured' ? 'The agent door is not set up.' : 'Not Everly.', reason: key, help: KEY_HELP[key] });
+  }
   let body; try { body = JSON.parse(event.isBase64Encoded ? Buffer.from(event.body || '', 'base64').toString('utf8') : event.body || '{}'); } catch (e) { return json(400, { error: 'Body is not JSON.' }); }
   const { getAllClients } = require('../portal/clients.js');
   const blobs = require('../portal/blobs.js');
